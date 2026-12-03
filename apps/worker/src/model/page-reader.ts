@@ -128,7 +128,7 @@ export async function askWithPages(opts: {
           continue
         }
 
-        let rendered: PageContent | null = null
+        let rendered: Pick<PageContent, 'text' | 'links'> | null = null
         if (url && !pages.some((p) => p.url === url)) {
           console.log(`${opts.logPrefix} opening ${url}`)
           rendered = await renderPage(url)

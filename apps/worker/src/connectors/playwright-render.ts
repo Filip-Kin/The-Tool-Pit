@@ -41,6 +41,12 @@ export interface PageContent {
   text: string
   /** Same-site links, as `label → url`, in document order. */
   links: string[]
+  /**
+   * The page asks for something to be filled in: a form outside the nav and
+   * footer with a message box, a choice or a date, or a form or booking
+   * service embedded or linked. A page that only says "email us" has none.
+   */
+  hasForm: boolean
 }
 
 /** Visible text out of raw HTML, for the no-browser path. */
@@ -172,7 +178,11 @@ export async function withRenderedPage<T>(
       if (['image', 'media', 'font'].includes(type)) void route.abort()
       else void route.continue()
     })
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: TIMEOUT_MS })
+    const res = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: TIMEOUT_MS })
+    if (res && res.status() >= 400) {
+      console.warn(`[render] ${url} answered ${res.status()}`)
+      return null
+    }
     await page.waitForLoadState('networkidle', { timeout: SETTLE_MS }).catch(() => {})
     // A team list that lazy-loads needs to be scrolled into view first.
     await page.evaluate('window.scrollTo(0, document.body.scrollHeight)').catch(() => {})
@@ -220,8 +230,30 @@ async function renderWithBrowser(url: string): Promise<PageContent | null> {
     // timeout on a page that finished rendering in two seconds. Wait for the
     // DOM, then give the network a short grace period for the JavaScript that
     // fills a Wix or Squarespace page in.
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: TIMEOUT_MS })
+    const res = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: TIMEOUT_MS })
+    // AN ERROR PAGE IS NOT THE PAGE. A 404 still renders the site's menu, and
+    // its text and links used to be read as the page: Rutland's /contact 404
+    // (2026-12-03) became the proof for a "sign-up link" that was only a menu
+    // item. Treated as not loaded; the plain fetch below refuses it too.
+    if (res && res.status() >= 400) {
+      console.warn(`[render] ${url} answered ${res.status()}`)
+      return null
+    }
     await page.waitForLoadState('networkidle', { timeout: SETTLE_MS }).catch(() => {})
+
+    const hasForm = (await page.evaluate(`
+      (() => {
+        const host = ${FORM_HOST.toString()};
+        for (const el of document.querySelectorAll('iframe[src], embed[src], a[href]')) {
+          if (host.test(el.getAttribute('src') || el.getAttribute('href') || '')) return true;
+        }
+        for (const f of document.querySelectorAll('form')) {
+          if (f.closest('nav, footer, header')) continue;
+          if (f.querySelector('textarea, select, input[type=date], input[type=time], input[type=datetime-local], input[type=tel], input[type=number]')) return true;
+        }
+        return false;
+      })()
+    `)) as boolean
 
     // Links BEFORE the strip, because nav and footer are exactly where a site
     // keeps its page list, and they are removed for the text.
@@ -274,7 +306,7 @@ async function renderWithBrowser(url: string): Promise<PageContent | null> {
 
     const cleaned = text.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim().slice(0, MAX_TEXT_LENGTH)
     if (!cleaned) return null
-    return { text: cleaned, links: relevantLinks(links, url) }
+    return { text: cleaned, links: relevantLinks(links, url), hasForm }
   } catch (err) {
     console.warn(`[render] browser could not read ${url}: ${String(err).split('\n')[0]}`)
     return null
@@ -303,7 +335,7 @@ async function fetchAsText(url: string): Promise<PageContent | null> {
         // A malformed href contributes nothing.
       }
     }
-    return { text, links: relevantLinks(links, url) }
+    return { text, links: relevantLinks(links, url), hasForm: htmlHasForm(html) }
   } catch {
     return null
   }
@@ -326,7 +358,7 @@ async function fetchAsText(url: string): Promise<PageContent | null> {
  * what it costs or how to enter.
  */
 const FORM_HOST =
-  /(?:docs\.google\.com\/forms|forms\.gle|eventbrite\.|jotform\.|signupgenius\.|regfox\.|calendly\.|typeform\.|airtable\.com\/(?:shr|app))/i
+  /(?:docs\.google\.com\/forms|forms\.gle|forms\.office\.com|eventbrite\.|jotform\.|signupgenius\.|regfox\.|calendly\.|typeform\.|airtable\.com\/(?:shr|app)|acuityscheduling\.|setmore\.|simplybook\.|tidycal\.|youcanbook\.me)/i
 
 const SIGNUP_PATH = /(?:^|[/.\-_])(?:regist|signup|sign-up|apply|volunteer|ticket|pay|entry|enter)/i
 
@@ -360,6 +392,18 @@ function relevantLinks(links: string[], pageUrl: string): string[] {
     if (out.length >= 60) break
   }
   return out
+}
+
+/** hasForm for the no-browser path: the same test, on the raw HTML. */
+export function htmlHasForm(html: string): boolean {
+  const body = html.replace(/<(script|style|noscript|nav|footer|header)[\s\S]*?<\/\1>/gi, ' ')
+  for (const m of body.matchAll(/<(?:iframe|embed)\b[^>]*\bsrc=["']([^"']+)|<a\b[^>]*\bhref=["']([^"']+)/gi)) {
+    if (FORM_HOST.test(m[1] ?? m[2] ?? '')) return true
+  }
+  for (const m of body.matchAll(/<form\b[\s\S]*?<\/form>/gi)) {
+    if (/<(?:textarea|select)\b|<input\b[^>]*type=["']?(?:date|time|datetime-local|tel|number)\b/i.test(m[0])) return true
+  }
+  return false
 }
 
 export async function renderPage(url: string): Promise<PageContent | null> {

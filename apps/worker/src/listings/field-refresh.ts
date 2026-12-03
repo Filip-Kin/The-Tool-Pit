@@ -33,8 +33,8 @@
  *     is not a change (street, country, punctuation in hours), a team name is
  *     never rewritten, an address only from a page about the place, hours
  *     only as a recurring schedule, availability only on explicit words, a
- *     sign-up link never a contact page, contact text kept while it is still
- *     on the page.
+ *     sign-up link never a contact page and only a page with a form on it,
+ *     contact text kept while it is still on the page.
  *
  * Every write logs each column's full old value to listing_changes in the same
  * transaction (change-log.ts), so any run can be undone with
@@ -72,6 +72,7 @@ import {
   sameCountry,
   sameMeaningText,
   sameStreet,
+  signupPageRefusal,
   type GuardKind,
 } from './refresh-rules.js'
 
@@ -478,13 +479,24 @@ export async function processFieldRefreshJob(payload: FieldRefreshPayload = {}):
         personSet,
       })
 
+      // A sign-up link is opened, and kept only when its page has a form
+      // (signupPageRefusal). A page that did not load is tried again next week.
+      let unverified = false
+      for (const c of [...plan.changes]) {
+        if (c.key !== 'contactUrl' || typeof c.to !== 'string') continue
+        const why = /^https?:\/\//i.test(c.to) ? signupPageRefusal(c.to, await renderPage(c.to)) : 'not a web address'
+        if (!why) continue
+        plan.changes = plan.changes.filter((x) => x !== c)
+        plan.refused.push(`contactUrl: ${why}`)
+        if (why === 'sign-up page did not load') unverified = true
+      }
+
       // THE SECOND READING (verify-changes.ts): every change the rules let
       // through is read again against the pages and this field before it is
       // written. Only "right" is written. Team 195's email became "Your slot
       // is not booked until a mentor emails you back" (2026-11-12), and the
       // STEM Gym's email became "Send us a message to request a time."
       // (2026-10-15), both with real quotes. No answer writes nothing.
-      let unverified = false
       if (!dry && plan.changes.length > 0) {
         const show = (v: unknown) => (v === null || v === undefined || v === '' ? '-' : typeof v === 'string' ? v : JSON.stringify(v))
         const verdicts = await verifyChanges({

@@ -196,7 +196,8 @@ const DATE_PATTERNS = [
 ]
 
 /** Hosts that serve forms: the time choices on a request form are slots, not opening hours. */
-const FORM_HOSTS = /(?:^|\.)(?:forms\.gle|docs\.google\.com|forms\.office\.com|typeform\.com|jotform\.com|signupgenius\.com|calendly\.com)$/i
+const FORM_HOSTS =
+  /(?:^|\.)(?:forms\.gle|docs\.google\.com|forms\.office\.com|typeform\.com|jotform\.com|signupgenius\.com|calendly\.com|acuityscheduling\.com|setmore\.com|simplybook\.me|tidycal\.com|youcanbook\.me)$/i
 const DAY_OR_TIME =
   /\b(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\b|\bweek(?:day|end|night)s?\b|\bdaily\b|\bevery day\b|\bnightly\b|\b24\/7\b|\bnoon\b|\bmidnight\b|\d\s*(?:am|pm|a\.m\.|p\.m\.)|\b\d{1,2}:\d{2}\b/i
 
@@ -248,6 +249,20 @@ export function signupLinkRefusal(url: string): string | null {
   if (isSiteHomeUrl(url)) return 'site home page, not a sign-up form'
   if (isGenericPageUrl(url)) return 'generic contact page, not a sign-up form'
   return null
+}
+
+/**
+ * The sign-up link's own page must ask for something. A form or booking
+ * service host passes on its URL; any other page passes only when it loaded
+ * and has a form (PageContent.hasForm). Rutland's /practice-field page
+ * (2026-12-03) says "contact info@rutlandrobotics.org" and has no form: the
+ * email is the way in, and the page is not a sign-up link.
+ */
+export function signupPageRefusal(url: string, page: { hasForm: boolean } | null): string | null {
+  const host = parseUrl(url)?.hostname ?? ''
+  if (host && FORM_HOSTS.test(host)) return null
+  if (!page) return 'sign-up page did not load'
+  return page.hasForm ? null : 'no form on the sign-up page'
 }
 
 // #endregion
