@@ -3,7 +3,8 @@ import { normaliseCountry, streetLine } from '@the-tool-pit/db/country'
 import { Queue } from 'bullmq'
 import { getDb } from '@/lib/db'
 import { getRedis } from '@/lib/redis'
-import { eventListingCandidates, eventListings } from '@the-tool-pit/db'
+import { createHash } from 'node:crypto'
+import { eventListingCandidates, eventListings, eventRosterSnapshots, type RosterTeam } from '@the-tool-pit/db'
 import { bumpListingSourceCounter, eventListingFromCandidate } from '@/lib/admin/listing-discovery'
 import { uniqueEventSlug } from '@/lib/queries/event-listings'
 import { eventPublishBlockers } from '@/lib/events/publish-bar'
@@ -293,6 +294,31 @@ export async function acceptEventCandidateBody(
   // Chief Delphi thread as two separate candidates; dedupe only runs at insert
   // time, so publishing one used to leave its twin sitting in pending forever.
   await closeTwinCandidates(candidate, created.id)
+
+  // KEEP THE ROSTER THE MODERATOR JUST REVIEWED. The read scraped the
+  // organiser's team list and the review screen showed it; accept used to drop
+  // it, so a listing published after its event (Carleton Capital Circuit,
+  // 2026-12-14: 15 teams on carletoncc.ca, none in TBA) never got a count. It
+  // lands as the first approved site snapshot, the same shape a clean scrape
+  // writes (hash of the numbers alone, as roster-refresh hashTeams).
+  const reviewed = (candidate.extracted?.rosterTeams ?? []) as RosterTeam[]
+  if (reviewed.length > 0 && row.teamListUrl) {
+    const counted = reviewed.filter((t) => !t.waitlisted).length
+    await db.insert(eventRosterSnapshots).values({
+      eventListingId: created.id,
+      sourceUrl: row.teamListUrl,
+      httpStatus: 200,
+      teamCount: reviewed.length,
+      teams: reviewed,
+      contentHash: createHash('sha256').update(reviewed.map((t) => t.number).join(',')).digest('hex'),
+      changed: true,
+      status: 'approved',
+    })
+    await db
+      .update(eventListings)
+      .set({ registeredTeamCount: counted, teamCountUpdatedAt: new Date(), updatedAt: new Date() })
+      .where(eq(eventListings.id, created.id))
+  }
 
   // Read the team list straight away instead of waiting for the daily sweep.
   // The row carries whatever source it has; the worker picks website vs TBA.
