@@ -37,7 +37,7 @@
  * its TBA key, if any, is never read over the top of what the owner typed.
  */
 import { createHash } from 'node:crypto'
-import { and, desc, eq, gte, inArray, isNull, ne, or } from 'drizzle-orm'
+import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from 'drizzle-orm'
 import { latestRosterForDay } from '@the-tool-pit/db/roster-days'
 import { getDb, eventListings, eventListingCandidates, eventRosterSnapshots, isHumanEdited, getTeamNames, type RosterTeam } from '@the-tool-pit/db'
 import { delay } from '../connectors/base.js'
@@ -79,18 +79,18 @@ const OFFSEASON_EVENT_TYPES = new Set([99, 100])
 /**
  * Where a listing's roster should be read from THIS run.
  *
- * TBA is not always the better source. An event's own team-list page is what an
- * organiser keeps current before the event runs, and it is often live weeks
- * before TBA has even coded the event. Once the event has started TBA becomes
- * authoritative: it holds the roster that actually turned up, deterministically
- * and without a per-site parser.
+ * THE ORGANISER'S LIST FIRST. TBA's team list is read only when the event's own
+ * site has none (Filip, 2026-12-14: "the organizer's website usually has better
+ * data"). The organiser's page is often live weeks before TBA codes the event,
+ * and it carries the B teams and late swaps TBA misses.
  *
- *   - Both sources, event not started yet -> the WEBSITE, even though a tbaKey
- *     exists, because the organiser's page is fresher pre-event.
- *   - Both sources, event started or over  -> TBA, now authoritative.
+ *   - Both sources, event not over         -> the WEBSITE.
+ *   - Both sources, event over             -> NOTHING when a site roster was
+ *     ever read (its last count stands, as for website-only below), TBA when
+ *     the site never gave one.
  *   - One source only                      -> that source.
- *   - No startDate                         -> treat as NOT started (most
- *     listings are upcoming), so the website wins when it exists.
+ *   - The site page is down, or no parser can read a list off it and no site
+ *     roster was ever read -> TBA for that run (in the job below).
  *   - Website only, event over             -> NOTHING. The roster that turned up
  *     is the last count read; an organiser clears or reworks the page after the
  *     event, and reading that as a broken parser posted a false alert (Blue
@@ -108,6 +108,8 @@ export function chooseRosterSource(
     startDate?: string | null
     endDate?: string | null
     eventStatus?: string | null
+    /** A roster was read off the event's own site at some point. */
+    hasSiteRoster?: boolean
   },
   today: string,
 ): 'tba' | 'site' | null {
@@ -117,9 +119,9 @@ export function chooseRosterSource(
   if (!hasTba && !hasUrl) return null
   if (hasTba && !hasUrl) return 'tba'
   if (hasUrl && !hasTba) return eventIsOver(listing, today) ? null : 'site'
-  // Both exist: the website until the event starts, TBA once it has.
-  const started = Boolean(listing.startDate) && today >= (listing.startDate as string)
-  return started ? 'tba' : 'site'
+  // Both exist: the website, and TBA only when the site never had a list.
+  if (!eventIsOver(listing, today)) return 'site'
+  return listing.hasSiteRoster ? null : 'tba'
 }
 
 /** The stored parser could not run because the page never loaded in the browser. */
@@ -451,10 +453,22 @@ export async function processRosterRefreshJob(
       l.eventStatus !== 'cancelled' &&
       (!payload.listingId || l.id === payload.listingId),
   )
-  // Source per listing decided by timing, not by "does it have a key". A listing
-  // with both a tbaKey and a teamListUrl reads from its own site until it starts
-  // and from TBA after. See chooseRosterSource.
+  // Source per listing: the organiser's own list first, TBA only when the site
+  // has none. See chooseRosterSource. A site roster counts once a non-empty,
+  // non-rejected snapshot was read from anywhere other than TBA.
   const today = new Date().toISOString().slice(0, 10)
+  const siteRead = await db
+    .selectDistinct({ id: eventRosterSnapshots.eventListingId })
+    .from(eventRosterSnapshots)
+    .where(
+      and(
+        sql`${eventRosterSnapshots.status} <> 'rejected'`,
+        sql`${eventRosterSnapshots.teamCount} > 0`,
+        sql`${eventRosterSnapshots.sourceUrl} not like ${`${TBA_BASE}%`}`,
+      ),
+    )
+  const siteRosterIds = new Set(siteRead.map((r) => r.id))
+  for (const l of wanted) Object.assign(l, { hasSiteRoster: siteRosterIds.has(l.id) })
   // A listing with only a day-2 TBA key (day 1 not coded yet) still reads TBA.
   const withKey = wanted.filter(
     (l) => chooseRosterSource(l, today) === 'tba' || (!l.tbaKey && !l.teamListUrl && l.tbaKeyDay2),
@@ -640,8 +654,16 @@ export async function processRosterRefreshJob(
       } else if (!hasParser || urlChanged) {
         // No parser, or the page moved. Write one and prove it before trusting
         // it; generate retries ten times and pings Discord on total failure.
-        const gen = await generateTeamListParser({ eventName: listing.name, url })
+        // No list on the site yet and a TBA key: TBA's list stands in, and the
+        // give-up alert stays quiet because the roster is still known.
+        const tbaStandsIn = Boolean(listing.tbaKey) && previousTeams.length === 0
+        const gen = await generateTeamListParser({ eventName: listing.name, url, notifyOnGiveUp: !tbaStandsIn })
         if (!gen) {
+          if (tbaStandsIn) {
+            console.warn(`[roster-refresh] ${listing.name}: no team list readable on ${url}; reading TBA ${listing.tbaKey}`)
+            await readTba(listing)
+            continue
+          }
           stats.failed++
           console.warn(`[roster-refresh] ${listing.name}: could not generate a parser for ${url}`)
           continue

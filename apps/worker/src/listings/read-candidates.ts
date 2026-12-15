@@ -179,7 +179,10 @@ export async function processReadCandidatesJob(
         const merged: Record<string, unknown> = rereading
           ? { ...base, ...read.fields }
           : { ...read.fields, ...base }
-        if (vertical === 'event' && !rereading) Object.assign(merged, competitionDaysInside(base, read.fields as Record<string, unknown>))
+        if (vertical === 'event' && !rereading) {
+          Object.assign(merged, competitionDaysInside(base, read.fields as Record<string, unknown>))
+          Object.assign(merged, organiserLocation(base, read.fields as Record<string, unknown>, read.evidence))
+        }
         const added = Object.keys(read.fields).filter((k) => !(k in stripEmpty(existing))).length
 
         // A PIN AND A TBA CODE, both lookups rather than readings.
@@ -293,6 +296,42 @@ function stripEmpty(input: Record<string, unknown>): Record<string, unknown> {
   for (const [k, v] of Object.entries(input)) {
     if (v === null || v === undefined || v === '') continue
     out[k] = v
+  }
+  return out
+}
+
+const LOCATION_KEYS = ['venueName', 'address', 'city', 'region'] as const
+
+/**
+ * The organiser's own pages win over TBA on WHERE the event is. TBA's venue and
+ * address are whatever the event was coded with, and they go stale or arrive as
+ * a map lookup: Carleton Capital Circuit (2026onccc) came in with TBA's
+ * "9376 University Rd" while carletoncc.ca/contact.html said "1125 Colonel By
+ * Drive", and the read's quote was thrown away because discovery's field won.
+ *
+ * A location field the reader quoted from a page that is not TBA replaces the
+ * TBA value when the two differ. A quote from TBA, from the thread, or with no
+ * source changes nothing. When anything moves, the pin is cleared so the
+ * geocode below runs on the organiser's address.
+ */
+export function organiserLocation(
+  existing: Record<string, unknown>,
+  read: Record<string, unknown>,
+  evidence: Partial<Record<string, { quote?: string; source?: string }>>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const key of LOCATION_KEYS) {
+    const next = read[key]
+    if (typeof next !== 'string' || !next.trim()) continue
+    const source = evidence[key]?.source ?? ''
+    if (!/^https?:\/\//i.test(source) || /thebluealliance\.com/i.test(source)) continue
+    const prev = existing[key]
+    if (typeof prev === 'string' && prev.trim().toLowerCase() === next.trim().toLowerCase()) continue
+    out[key] = next
+  }
+  if (Object.keys(out).length > 0) {
+    out.latitude = null
+    out.longitude = null
   }
   return out
 }

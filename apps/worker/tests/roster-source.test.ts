@@ -6,9 +6,8 @@ import type { RosterTeam } from '@the-tool-pit/db'
 const t = (...nums: number[]): RosterTeam[] => nums.map((number) => ({ number, robot: null }))
 
 // The one rule these tests exist to pin: an event's OWN site is the roster
-// source until it starts, and TBA is authoritative once it has. A regression
-// here silently swaps a fresh pre-event list for a TBA event that has not been
-// coded yet, or keeps scraping a page after TBA holds the real turnout.
+// source, and TBA's list is read only when the site has none (Filip,
+// 2026-12-14: the organiser's website usually has better data).
 const TODAY = '2026-07-15'
 
 describe('chooseRosterSource', () => {
@@ -18,16 +17,19 @@ describe('chooseRosterSource', () => {
     ).toBe('site')
   })
 
-  it('switches to TBA once the event has started', () => {
+  it('keeps the website while the event runs, even with a tbaKey', () => {
     expect(
-      chooseRosterSource({ tbaKey: '2026miket', teamListUrl: 'https://x/teams', startDate: '2026-07-10' }, TODAY),
-    ).toBe('tba')
-  })
-
-  it('treats the start day itself as started (TBA authoritative)', () => {
+      chooseRosterSource({ tbaKey: '2026miket', teamListUrl: 'https://x/teams', startDate: '2026-07-14', endDate: TODAY }, TODAY),
+    ).toBe('site')
     expect(
       chooseRosterSource({ tbaKey: '2026miket', teamListUrl: 'https://x/teams', startDate: TODAY }, TODAY),
-    ).toBe('tba')
+    ).toBe('site')
+  })
+
+  it('after the event keeps the last site count, or reads TBA when the site never gave a list', () => {
+    const over = { tbaKey: '2026miket', teamListUrl: 'https://x/teams', startDate: '2026-07-10', endDate: '2026-07-11' }
+    expect(chooseRosterSource({ ...over, hasSiteRoster: true }, TODAY)).toBeNull()
+    expect(chooseRosterSource({ ...over, hasSiteRoster: false }, TODAY)).toBe('tba')
   })
 
   it('missing startDate means not started, so the website wins when it exists', () => {
@@ -60,9 +62,6 @@ describe('chooseRosterSource', () => {
   it('keeps reading TBA after the event when a key exists', () => {
     expect(
       chooseRosterSource({ tbaKey: '2026miket', teamListUrl: null, startDate: '2026-07-10', endDate: '2026-07-11' }, TODAY),
-    ).toBe('tba')
-    expect(
-      chooseRosterSource({ tbaKey: '2026miket', teamListUrl: 'https://x/teams', startDate: '2026-07-10', endDate: '2026-07-11' }, TODAY),
     ).toBe('tba')
   })
 
